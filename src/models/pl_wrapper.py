@@ -471,28 +471,81 @@ class PLWrapper(pl.LightningModule):
         norms = grad_norm(self.model, norm_type=2)
         self.log_dict(norms)
 
+    def _unpack_model_output(self, output):
+        """
+        Supports both:
+            logits
+        and:
+            logits, aux_losses
+        """
+        if isinstance(output, tuple):
+            logits, aux_losses = output
+        else:
+            logits = output
+            aux_losses = {}
+
+        return logits, aux_losses
+
+    def _compute_total_loss(self, logits, targets, aux_losses):
+        task_loss = self.criterion(logits, targets)
+        total_loss = task_loss
+
+        if "content_adv_loss" in aux_losses:
+            content_adv_weight = self.config.model.get("content_adv_loss_weight", 0.1)
+            total_loss = total_loss + content_adv_weight * aux_losses["content_adv_loss"]
+
+        return total_loss, task_loss
+
     def training_step(self, train_batch, batch_idx):
         """Training step."""
         input_features, targets = train_batch
 
-        logits = self.forward(input_features)
-        loss = self.criterion(logits, targets)
+        output = self.forward(input_features)
+        logits, aux_losses = self._unpack_model_output(output)
+
+        loss, task_loss = self._compute_total_loss(
+            logits=logits,
+            targets=targets,
+            aux_losses=aux_losses,
+        )
 
         if self.config.data.get("mixup_alpha", 0.0) > 0.0:
-            targets = torch.argmax(targets, dim=1)
+            metric_targets = torch.argmax(targets, dim=1)
+        else:
+            metric_targets = targets
 
-        # Get predictions
         preds = torch.argmax(logits, dim=1)
-        # Store predictions and targets
-        self.train_preds.append(preds.cpu().numpy())
-        self.train_targets.append(targets.cpu().numpy())
 
-        # # Update and log training metrics
-        # metrics = self.train_metrics(logits, targets)
-        # # Log metrics
-        # self.log_dict(metrics, on_step=True, on_epoch=True, prog_bar=True, logger=True)
-        # Log training loss
-        self.log("train/loss", loss, on_step=True, on_epoch=True, prog_bar=True, logger=True)
+        self.train_preds.append(preds.detach().cpu().numpy())
+        self.train_targets.append(metric_targets.detach().cpu().numpy())
+
+        self.log(
+            "train/loss",
+            loss,
+            on_step=True,
+            on_epoch=True,
+            prog_bar=True,
+            logger=True,
+        )
+
+        self.log(
+            "train/task_loss",
+            task_loss,
+            on_step=True,
+            on_epoch=True,
+            prog_bar=False,
+            logger=True,
+        )
+
+        if "content_adv_loss" in aux_losses:
+            self.log(
+                "train/content_adv_loss",
+                aux_losses["content_adv_loss"],
+                on_step=True,
+                on_epoch=True,
+                prog_bar=False,
+                logger=True,
+            )
 
         return loss
 
@@ -500,29 +553,41 @@ class PLWrapper(pl.LightningModule):
         """Validation step."""
         input_features, targets = val_batch
 
-        logits = self.forward(input_features)
-        loss = self.criterion(logits, targets)
+        output = self.forward(input_features)
+        logits, aux_losses = self._unpack_model_output(output)
+
+        task_loss = self.criterion(logits, targets)
 
         if self.config.data.get("mixup_alpha", 0.0) > 0.0:
-            targets = torch.argmax(targets, dim=1)
+            metric_targets = torch.argmax(targets, dim=1)
+        else:
+            metric_targets = targets
 
-        # Get predictions
         preds = torch.argmax(logits, dim=1)
-        # Store predictions and targets
-        self.val_preds.append(preds.cpu().numpy())
-        self.val_targets.append(targets.cpu().numpy())
 
-        # # Update and log validation metrics
-        # metrics = self.val_metrics(logits, targets)
-        # # Log metrics
-        # self.log_dict(metrics, on_step=True, on_epoch=True, prog_bar=True, logger=True)
-        # Log validation loss
-        self.log("val/loss", loss, on_step=True, on_epoch=True, prog_bar=True, logger=True)
-        # Log confusion matrix
-        # preds = torch.argmax(logits, dim=1)
-        # self.confusion_matrix(preds, targets)
+        self.val_preds.append(preds.detach().cpu().numpy())
+        self.val_targets.append(metric_targets.detach().cpu().numpy())
 
-        return loss
+        self.log(
+            "val/loss",
+            task_loss,
+            on_step=True,
+            on_epoch=True,
+            prog_bar=True,
+            logger=True,
+        )
+
+        if "content_adv_loss" in aux_losses:
+            self.log(
+                "val/content_adv_loss",
+                aux_losses["content_adv_loss"],
+                on_step=False,
+                on_epoch=True,
+                prog_bar=False,
+                logger=True,
+            )
+
+        return task_loss
 
 
     def on_train_epoch_end(self):

@@ -53,6 +53,32 @@ from utils.dataloader import (
     BimodalEmbeddingF0MelSpecCollate,
 )
 
+QWEN_LABEL2MSP_LABELS = {
+    "Neutral": "N",
+    "Anger": "A",
+    "Happy": "H",
+    "Sad": "S",
+    "Fear": "F",
+    "Disgust": "D",
+    "Surprise": "U",
+}
+
+
+def unpack_model_output(output):
+        """
+        Supports both:
+            logits
+        and:
+            logits, aux_losses
+        """
+        if isinstance(output, tuple):
+            logits, aux_losses = output
+        else:
+            logits = output
+            aux_losses = {}
+
+        return logits, aux_losses
+
 
 def build_dataloaders(
     config: DictConfig,
@@ -303,12 +329,13 @@ def evaluate_model(
             raise TypeError(f"Unsupported type for inputs: {type(inputs)}")
 
         output = model(inputs)
+        logits, _ = unpack_model_output(output)
         # apply softmax and argmax
-        output = F.softmax(output, dim=1)
-        output = torch.argmax(output, dim=1)
+        probs = F.softmax(logits, dim=1)
+        preds = torch.argmax(probs, dim=1)
 
         targets.extend(target.cpu().numpy())
-        predictions.extend(output.cpu().numpy())
+        predictions.extend(preds.cpu().numpy())
 
     return targets, predictions
 
@@ -372,12 +399,49 @@ def main() -> None:
         type=int,
         help="Number of workers"
     )
+    parser.add_argument(
+        "--filter-type",
+        type=str,
+        default=None,
+        help="Filter type for the test data (e.g., 'equal', 'not_equal')"
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=str,
+        default="results",
+        help="Directory to save the results"
+    )
 
     args = parser.parse_args()
 
     config = OmegaConf.load(args.config_path)
 
     test_data = pd.read_csv(args.test_metadata_path)
+
+    print(test_data.columns)
+    print(test_data)
+    print(test_data["qwen_class"].value_counts())
+
+    if "qwen_class" in test_data.columns:
+        test_data["qwen_class"] = test_data["qwen_class"].map(QWEN_LABEL2MSP_LABELS)
+
+        # verify if the values of "qwen_class" are in the config.data.label2id
+        for label in test_data["qwen_class"].unique():
+            assert label in config.data.label2id, f"Label {label} not in config.data.label2id"
+
+        if args.filter_type == "equal":
+            print("Filtering test data where 'qwen_class' is equal to 'EmoClass'")
+            # filter only rows in which "qwen_class" is equal to "EmoClass"
+            test_data = test_data[test_data["qwen_class"] == test_data["EmoClass"]].copy()
+        elif args.filter_type == "not_equal":
+            print("Filtering test data where 'qwen_class' is not equal to 'EmoClass'")
+            # filter only rows in which "qwen_class" is not equal to "EmoClass"
+            test_data = test_data[test_data["qwen_class"] != test_data["EmoClass"]].copy()
+        elif args.filter_type is not None:
+            raise ValueError(f"Invalid filter type: {args.filter_type}. Must be 'equal', 'not_equal', or None.")
+
+        test_data = test_data.reset_index(drop=True)
+
     test_dataloader = build_dataloaders(
         config=config,
         test_data=test_data,
@@ -395,14 +459,35 @@ def main() -> None:
         device=f"cuda:{args.gpu}"
     )
 
-    output_dir = "results"
+    output_dir = args.output_dir
     os.makedirs(output_dir, exist_ok=True)
     filename = f"results-{args.checkpoint_path.split('/')[-4]}-{os.path.basename(args.test_metadata_path)[:-4]}"
     output_filepath = os.path.join(output_dir, filename)
 
-    df_test_metadata = pd.read_csv(args.test_metadata_path)
+    # df_test_metadata = pd.read_csv(args.test_metadata_path)
 
-    filenames = df_test_metadata[args.filename_column].tolist()
+    # filenames = df_test_metadata[args.filename_column].tolist()
+
+    # df_submission = pd.DataFrame(
+    #     {
+    #         "FileName": filenames,
+    #         "pred": predictions,
+    #         "target": targets,
+    #     }
+    # )
+
+    filenames = test_data[args.filename_column].tolist()
+
+    print(f"Number of filenames:   {len(filenames)}")
+    print(f"Number of predictions: {len(predictions)}")
+    print(f"Number of targets:     {len(targets)}")
+
+    assert len(filenames) == len(predictions) == len(targets), (
+        f"Length mismatch: "
+        f"filenames={len(filenames)}, "
+        f"predictions={len(predictions)}, "
+        f"targets={len(targets)}"
+    )
 
     df_submission = pd.DataFrame(
         {
@@ -451,6 +536,7 @@ def main() -> None:
     plt.xlabel("Predicted")
     plt.ylabel("True")
     plt.savefig(output_filepath+"-confusion_matrix.png")
+
 
 if __name__ == "__main__":
     main()

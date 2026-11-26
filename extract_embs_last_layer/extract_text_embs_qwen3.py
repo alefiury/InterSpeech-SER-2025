@@ -17,6 +17,8 @@ from nemo.collections.asr.models import ASRModel
 #     print("NeMo is not installed. Please install NeMo to use ASRModel.")
 #     ASRModel = None
 
+torch.backends.cudnn.enabled = False
+
 
 def get_asr_model():
     if ASRModel is not None:

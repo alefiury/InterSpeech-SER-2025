@@ -29,6 +29,47 @@ ACTIVATIONS_FUNCS = {
 }
 
 
+class GradientReversalFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, lambda_):
+        ctx.lambda_ = lambda_
+        return x.view_as(x)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return -ctx.lambda_ * grad_output, None
+
+
+class GradientReversalLayer(nn.Module):
+    def __init__(self, lambda_: float = 1.0):
+        super().__init__()
+        self.lambda_ = lambda_
+
+    def forward(self, x):
+        return GradientReversalFunction.apply(x, self.lambda_)
+
+
+class ContentAdversary(nn.Module):
+    def __init__(
+        self,
+        audio_dim: int,
+        content_dim: int,
+        hidden_dim: int = 1024,
+        dropout: float = 0.1,
+    ):
+        super().__init__()
+
+        self.net = nn.Sequential(
+            nn.Linear(audio_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, content_dim),
+        )
+
+    def forward(self, audio_emb):
+        return self.net(audio_emb)
+
+
 def swish(x: torch.Tensor) -> torch.Tensor:
     """
     Swish_{β=1}(x) = x * sigmoid(x),
@@ -128,6 +169,9 @@ class MLPBase(nn.Module):
     def forward(self, x):
         logits = self.layers(x)
         return logits
+
+
+
 
 
 class Pooling(nn.Module):
@@ -814,6 +858,13 @@ class SERDynamicAudioTextModel(nn.Module):
         text_proj_dropout: float = 0.2,
         # use transformer encoder
         use_transformer_enc: bool = False,
+        # content adversarial loss
+        use_content_grl: bool = False,
+        content_grl_lambda: float = 1.0,
+        content_adv_loss_weight: float = 0.1,
+        content_adv_hidden_dim: int = 1024,
+        content_adv_loss_type: str = "cosine",
+        content_temperature: float = 0.07, # used only for contrastive loss
     ):
         super().__init__()
         self.audio_model_name = audio_model_name
@@ -897,6 +948,24 @@ class SERDynamicAudioTextModel(nn.Module):
             nn.ReLU(),
             nn.Dropout(text_proj_dropout),
         )
+
+        self.use_content_grl = use_content_grl
+        self.content_adv_loss_weight = content_adv_loss_weight
+        self.content_adv_loss_type = content_adv_loss_type
+        self.content_temperature = content_temperature
+
+        if use_content_grl:
+            self.grl = GradientReversalLayer(lambda_=content_grl_lambda)
+
+            self.content_adversary = ContentAdversary(
+                audio_dim=audio_feat_dim,
+                content_dim=text_feat_dim,
+                hidden_dim=content_adv_hidden_dim,
+                dropout=audio_proj_dropout,
+            )
+        else:
+            self.grl = None
+            self.content_adversary = None
 
         self.use_transformer_enc = use_transformer_enc
         if use_transformer_enc:
@@ -1063,6 +1132,61 @@ class SERDynamicAudioTextModel(nn.Module):
 
         return audio_embeddings, text_embeddings
 
+    def _content_adversarial_loss(
+        self,
+        audio_embeddings: torch.Tensor,
+        content_embeddings: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        Makes an adversarial head predict content from audio.
+
+        The adversary minimizes this loss.
+        Because audio passes through GRL, the audio side maximizes this loss.
+
+        Args:
+            audio_embeddings: [B, audio_dim]
+            content_embeddings: [B, content_dim]
+
+        Returns:
+            Scalar adversarial content loss.
+        """
+
+        # Do not update the content representation itself.
+        # We want audio to lose content information, not content to move away.
+        content_embeddings = content_embeddings.detach()
+
+        reversed_audio = self.grl(audio_embeddings)
+        predicted_content = self.content_adversary(reversed_audio)
+
+        if self.content_adv_loss_type == "cosine":
+            predicted_content = F.normalize(predicted_content, dim=-1)
+            content_embeddings = F.normalize(content_embeddings, dim=-1)
+
+            # The adversary tries to maximize cosine similarity.
+            # The audio side receives reversed gradients and tries to minimize it.
+            loss = 1.0 - (predicted_content * content_embeddings).sum(dim=-1).mean()
+
+        elif self.content_adv_loss_type == "infonce":
+            predicted_content = F.normalize(predicted_content, dim=-1)
+            content_embeddings = F.normalize(content_embeddings, dim=-1)
+
+            logits = predicted_content @ content_embeddings.T
+            logits = logits / self.content_temperature
+
+            labels = torch.arange(
+                logits.size(0),
+                device=logits.device,
+                dtype=torch.long,
+            )
+
+            loss = F.cross_entropy(logits, labels)
+
+        else:
+            raise ValueError(
+                f"Unknown content_adv_loss_type: {self.content_adv_loss_type}"
+            )
+
+        return loss
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # Get embeddings
@@ -1084,8 +1208,22 @@ class SERDynamicAudioTextModel(nn.Module):
         else:
             # Concatenate audio and text embeddings
             logits_input = torch.cat((audio_embeddings, text_embeddings), dim=-1)  # [B, AF+TF]
+
         # MLP classification
         logits = self.mlp(logits_input).squeeze(-1)
+
+        losses = {}
+
+        if self.use_content_grl:
+            content_adv_loss = self._content_adversarial_loss(
+                audio_embeddings=audio_embeddings,
+                content_embeddings=text_embeddings,
+            )
+            losses["content_adv_loss"] = content_adv_loss
+
+        if len(losses) > 0:
+            return logits, losses
+
         return logits
 
 
@@ -2346,6 +2484,13 @@ class SERBimodalEmbeddingModel(nn.Module):
         use_mdat_multihead: bool = False,
         # use SwiGLU MLP
         use_swiglu_mlp: bool = False,
+        # content adversarial loss
+        use_content_grl: bool = False,
+        content_grl_lambda: float = 1.0,
+        content_adv_loss_weight: float = 0.1,
+        content_adv_hidden_dim: int = 1024,
+        content_adv_loss_type: str = "cosine",
+        content_temperature: float = 0.07, # used only for contrastive loss
     ):
         super().__init__()
         # Only one special pooling/fusion can be active at once.
@@ -2384,6 +2529,26 @@ class SERBimodalEmbeddingModel(nn.Module):
             nn.ReLU(),
             nn.Dropout(text_proj_dropout),
         )
+
+        self.use_content_grl = use_content_grl
+        self.content_adv_loss_weight = content_adv_loss_weight
+        self.content_adv_loss_type = content_adv_loss_type
+        self.content_temperature = content_temperature
+
+        if use_content_grl:
+            print("="*100)
+            print(f"Using Content Adversarial Loss with GRL (lambda={content_grl_lambda})!")
+            self.grl = GradientReversalLayer(lambda_=content_grl_lambda)
+
+            self.content_adversary = ContentAdversary(
+                audio_dim=audio_feat_dim,
+                content_dim=text_feat_dim,
+                hidden_dim=content_adv_hidden_dim,
+                dropout=audio_proj_dropout,
+            )
+        else:
+            self.grl = None
+            self.content_adversary = None
 
         self.use_transformer_enc = use_transformer_enc
         if use_transformer_enc:
@@ -2617,7 +2782,11 @@ class SERBimodalEmbeddingModel(nn.Module):
         if self.text_pooling_strategy == "attpool":
             text_embeddings = self.text_attpool(text_hidden_states)
         else:
-            text_embeddings = text_hidden_states.mean(dim=1)
+
+            if text_hidden_states.dim() == 3:
+                text_embeddings = text_hidden_states.mean(dim=1)
+            else:
+                text_embeddings = text_hidden_states
 
         return audio_embeddings, text_embeddings
 
@@ -2779,7 +2948,7 @@ class SERBimodalEmbeddingModel(nn.Module):
         self,
         audio_hidden_states: torch.Tensor,
         text_hidden_states: torch.Tensor
-    ) -> (torch.Tensor, torch.Tensor):
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
         # Projection
         A = self.audio_proj(audio_hidden_states)  # [B, Ta, Da]
         T = self.text_proj(text_hidden_states)    # [B, Tt, Dt]
@@ -2819,6 +2988,61 @@ class SERBimodalEmbeddingModel(nn.Module):
 
         return audio_embeddings, text_embeddings
 
+    def _content_adversarial_loss(
+        self,
+        audio_embeddings: torch.Tensor,
+        content_embeddings: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        Makes an adversarial head predict content from audio.
+
+        The adversary minimizes this loss.
+        Because audio passes through GRL, the audio side maximizes this loss.
+
+        Args:
+            audio_embeddings: [B, audio_dim]
+            content_embeddings: [B, content_dim]
+
+        Returns:
+            Scalar adversarial content loss.
+        """
+        # Do not update the content representation itself.
+        # We want audio to lose content information, not content to move away.
+        content_embeddings = content_embeddings.detach()
+
+        reversed_audio = self.grl(audio_embeddings)
+        predicted_content = self.content_adversary(reversed_audio)
+
+        if self.content_adv_loss_type == "cosine":
+            predicted_content = F.normalize(predicted_content, dim=-1)
+            content_embeddings = F.normalize(content_embeddings, dim=-1)
+
+            # The adversary tries to maximize cosine similarity.
+            # The audio side receives reversed gradients and tries to minimize it.
+            loss = 1.0 - (predicted_content * content_embeddings).sum(dim=-1).mean()
+
+        elif self.content_adv_loss_type == "infonce":
+            predicted_content = F.normalize(predicted_content, dim=-1)
+            content_embeddings = F.normalize(content_embeddings, dim=-1)
+
+            logits = predicted_content @ content_embeddings.T
+            logits = logits / self.content_temperature
+
+            labels = torch.arange(
+                logits.size(0),
+                device=logits.device,
+                dtype=torch.long,
+            )
+
+            loss = F.cross_entropy(logits, labels)
+
+        else:
+            raise ValueError(
+                f"Unknown content_adv_loss_type: {self.content_adv_loss_type}"
+            )
+
+        return loss
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         audio_hidden_states, text_hidden_states = x
         # check if model is using transformers base pooling
@@ -2843,6 +3067,20 @@ class SERBimodalEmbeddingModel(nn.Module):
         logits_input = torch.cat((audio_embeddings, text_embeddings), dim=-1)  # [B,AF+TF]
         # MLP classification
         logits = self.mlp(logits_input).squeeze(-1)
+
+        losses = {}
+
+        if self.use_content_grl:
+            print(f"Using Content Adversarial Loss with GRL (lambda={self.grl.lambda_})!")
+            content_adv_loss = self._content_adversarial_loss(
+                audio_embeddings=audio_embeddings,
+                content_embeddings=text_embeddings,
+            )
+            losses["content_adv_loss"] = content_adv_loss
+
+        if len(losses) > 0:
+            return logits, losses
+
         return logits
 
 

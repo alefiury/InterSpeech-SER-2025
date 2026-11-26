@@ -32,6 +32,15 @@ def build_dataloaders(config):
     train_data = pd.read_csv(config.datasets.train[0].metadata_path)
     val_data = pd.read_csv(config.datasets.val[0].metadata_path)
 
+    print(train_data[config.datasets.train[0].target_column].value_counts())
+    print(val_data[config.datasets.val[0].target_column].value_counts())
+
+    print(f"Initial train set size: {len(train_data)}, Initial val set size: {len(val_data)}")
+    # remove rows in which the config.datasets.train[0].target_column column is not in config.data.label2id
+    train_data = train_data[train_data[config.datasets.train[0].target_column].isin(config.data.label2id.keys())]
+    val_data = val_data[val_data[config.datasets.val[0].target_column].isin(config.data.label2id.keys())]
+    print(f"After filtering, train set size: {len(train_data)}, val set size: {len(val_data)}")
+
     # use map to build "target" column
     train_data["target"] = train_data[config.datasets.train[0].target_column].map(
         config.data.label2id

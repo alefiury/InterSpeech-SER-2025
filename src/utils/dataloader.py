@@ -1544,14 +1544,14 @@ class BimodalEmbeddingDataset(Dataset):
         text_features = self._load_file(text_filepath)
 
         # Mixup
-        if self.mixup_alpha > 0.0 and self.data_type == "train":
+        if self.mixup_alpha and self.mixup_alpha > 0.0 and self.data_type == "train":
             if random.random() < self.mixup_alpha:
                 audio_features, text_features, target = self._apply_mixup(index)
             else:
                 hot_target = torch.zeros(self.class_num)
                 hot_target[target] = 1.0
                 target = hot_target
-        elif self.mixup_alpha > 0.0 and self.data_type != "train":
+        elif self.mixup_alpha and self.mixup_alpha > 0.0 and self.data_type != "train":
             hot_target = torch.zeros(self.class_num)
             hot_target[target] = 1.0
             target = hot_target
@@ -1562,7 +1562,9 @@ class BimodalEmbeddingDataset(Dataset):
         if self.use_seqaug and random.random() < self.seqaug_p and self.data_type == "train":
             text_features = self.seqaug(text_features)
 
-        return audio_features.squeeze(0), text_features.squeeze(0), target
+        # print(f"Audio features shape: {audio_features.shape}, Text features shape: {text_features.shape}, Target: {target}")
+
+        return audio_features.squeeze(0).float(), text_features.squeeze(0).float(), target
 
 
 class BimodalEmbeddingCollate:
