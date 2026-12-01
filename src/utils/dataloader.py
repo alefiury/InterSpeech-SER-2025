@@ -492,6 +492,30 @@ class DynamicCollate:
         return (processed, genders), targets
 
 
+class WhiSPACollate:
+    """Build Whisper mel-features online for WhiSPA Small."""
+
+    def __init__(self, processor, target_sr: int = 16000):
+        self.processor = processor
+        self.target_sr = target_sr
+
+    def __call__(self, batch):
+        audios, genders, targets = zip(*batch)
+        processed = self.processor(
+            list(audios),
+            sampling_rate=self.target_sr,
+            return_tensors="pt",
+            return_attention_mask=True,
+        )
+        inputs = {"input_features": processed.input_features}
+        attention_mask = processed.get("attention_mask")
+        if attention_mask is not None:
+            inputs["attention_mask"] = attention_mask
+        genders = torch.stack([torch.as_tensor(g) for g in genders])
+        targets = torch.stack([torch.as_tensor(t) for t in targets])
+        return (inputs, genders), targets
+
+
 class DynamicAudioTextDataset(DynamicDataset):
     def __init__(
         self,

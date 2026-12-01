@@ -104,6 +104,11 @@ pip install -r requirements.txt --extra-index-url https://download.pytorch.org/w
     - Input Dim: 1024
     - openai/whisper-medium
 
+- WhiSPA Small
+    - 24 Layers
+    - Input Dim: 1034
+    - Jarhatz/WhiSPA-V1-Small
+
 - Whisper Large
     - 33 Layers
     - Input Dim: 1280

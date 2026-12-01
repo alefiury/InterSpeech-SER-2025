@@ -9,7 +9,7 @@ import numpy as np
 from torch.optim import Adam, AdamW
 from lightning.pytorch.utilities import grad_norm
 from torch.utils.data import WeightedRandomSampler
-from transformers import AutoTokenizer, AutoFeatureExtractor
+from transformers import AutoTokenizer, AutoFeatureExtractor, WhisperFeatureExtractor
 from torchmetrics import Accuracy, Precision, Recall, F1Score, MetricCollection, ConfusionMatrix
 from sklearn.metrics import accuracy_score, f1_score, recall_score, precision_score, confusion_matrix
 
@@ -20,6 +20,7 @@ except ImportError:
     FocalLoss = None
 
 from models.factory import create_ser_model
+from models.whispa_small import CACHE_DIR
 from utils.schedulers import CosineWarmupLR, LinearLR
 from utils.utils import build_dataloaders, get_classes_weights
 from utils.dataloader import (
@@ -38,7 +39,8 @@ from utils.dataloader import (
     BimodalEmbeddingF0Collate,
     BimodalEmbeddingF0MelSpecCollate,
     DynamicAudioTextF0MelSpecCollate,
-    DynamicTextCollate
+    DynamicTextCollate,
+    WhiSPACollate
 )
 
 
@@ -184,6 +186,16 @@ class PLWrapper(pl.LightningModule):
                 target_sr=self.config.data.target_sr,
                 processor=processor,
             )
+        elif self.config.model.model_type.lower() == "whispa":
+            processor = WhisperFeatureExtractor.from_pretrained(
+                self.config.model.token_generator_id,
+                revision=self.config.model.token_generator_revision,
+                cache_dir=str(CACHE_DIR),
+            )
+            collate_fn = WhiSPACollate(
+                processor=processor,
+                target_sr=self.config.data.target_sr,
+            )
         elif self.config.model.model_type.lower() == "dynamic_text":
             text_tokenizer = AutoTokenizer.from_pretrained(self.config.model.model_name)
             collate_fn = DynamicTextCollate(
@@ -301,6 +313,16 @@ class PLWrapper(pl.LightningModule):
             collate_fn = DynamicCollate(
                 target_sr=self.config.data.target_sr,
                 processor=processor,
+            )
+        elif self.config.model.model_type.lower() == "whispa":
+            processor = WhisperFeatureExtractor.from_pretrained(
+                self.config.model.token_generator_id,
+                revision=self.config.model.token_generator_revision,
+                cache_dir=str(CACHE_DIR),
+            )
+            collate_fn = WhiSPACollate(
+                processor=processor,
+                target_sr=self.config.data.target_sr,
             )
         elif self.config.model.model_type.lower() == "dynamic_text":
             text_tokenizer = AutoTokenizer.from_pretrained(self.config.model.model_name)

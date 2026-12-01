@@ -154,7 +154,8 @@ def build_dataloaders(config):
         )
     elif config.model.model_type.lower() == "dynamic" \
             or config.model.model_type.lower() == "nest" \
-            or config.model.model_type.lower() == "xeus":
+            or config.model.model_type.lower() == "xeus" \
+            or config.model.model_type.lower() == "whispa":
         train_dataset = DynamicDataset(
             data=train_data,
             base_dir=config.datasets.train[0].base_dir,
