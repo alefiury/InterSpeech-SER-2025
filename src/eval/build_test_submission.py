@@ -152,6 +152,23 @@ def build_dataloaders(
 
     return test_dataloader
 
+def move_to_device(inputs, device):
+    """
+    Moves a collate output to `device`, whatever its nesting: tensors, HF
+    BatchFeature/BatchEncoding (anything with `.to`), dicts, lists and tuples.
+    Non-tensor values (e.g. ints) are returned unchanged.
+    """
+    if isinstance(inputs, torch.Tensor):
+        return inputs.to(device)
+    if isinstance(inputs, dict):
+        return {k: move_to_device(v, device) for k, v in inputs.items()}
+    if isinstance(inputs, (list, tuple)):
+        return type(inputs)(move_to_device(i, device) for i in inputs)
+    if hasattr(inputs, "to"):
+        return inputs.to(device)
+    return inputs
+
+
 @torch.no_grad()
 def evaluate_model(
     config: DictConfig,
@@ -185,12 +202,7 @@ def evaluate_model(
     for batch in tqdm(test_dataloader, desc="Evaluating"):
         inputs, target = batch
 
-        if isinstance(inputs, torch.Tensor):
-            inputs = inputs.to(device)
-        if isinstance(inputs, list) or isinstance(inputs, tuple):
-            inputs = [i.to(device) for i in inputs]
-        else:
-            inputs = {k: v.to(device) for k, v in inputs.items()}
+        inputs = move_to_device(inputs, device)
 
         output = model(inputs)
         # apply softmax and argmax

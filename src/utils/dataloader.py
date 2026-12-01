@@ -158,7 +158,10 @@ class EmbeddingCollate:
             length = feature.shape[1]
             padded_features[i, :, :length, :] = feature
 
-        return padded_features, targets
+        # Lengths let the model ignore the padded frames when pooling
+        lengths = torch.tensor(lengths, dtype=torch.long)
+
+        return (padded_features, lengths), targets
 
 
 class LastLayerEmbeddingDataset(Dataset):
@@ -253,7 +256,10 @@ class LastLayerEmbeddingCollate:
         for i, f in enumerate(features):
             padded_features[i, :f.shape[0]] = f
 
-        return padded_features, targets
+        # Lengths let the model ignore the padded frames when pooling
+        lengths = torch.tensor(lengths, dtype=torch.long)
+
+        return (padded_features, lengths), targets
 
 
 class DynamicDataset(Dataset):
@@ -478,6 +484,9 @@ class DynamicCollate:
                 audios,
                 return_tensors="pt",
                 sampling_rate=self.target_sr,
+                # Marks which of the 3000 mel frames are real audio, so the model
+                # can ignore the 30 s zero padding when pooling
+                return_attention_mask=True,
             )
 
         return (processed, genders), targets
@@ -620,6 +629,9 @@ class DynamicAudioTextCollate:
                 audios,
                 return_tensors="pt",
                 sampling_rate=self.target_sr,
+                # Marks which of the 3000 mel frames are real audio, so the model
+                # can ignore the 30 s zero padding when pooling
+                return_attention_mask=True,
             )
 
         return (processed, tokenized_transcripts, genders), targets
@@ -783,8 +795,11 @@ class DynamicAudioTextSpeakerEmbDataset(DynamicDataset):
         # Impulse response (Reverberation) or Identity
         audio = self.impulse_response(audio.unsqueeze(0)).squeeze(0)
 
-        # gender
-        genders = self.genders[index]
+        # gender (-1 when gender data is not used, like the other dynamic datasets)
+        if self.use_gender_data:
+            genders = self.genders[index]
+        else:
+            genders = -1
 
         return audio.squeeze(0).numpy(), transcript, speaker_emb, genders, target
 
@@ -839,6 +854,9 @@ class DynamicAudioTextSpeakerEmbCollate:
                 audios,
                 return_tensors="pt",
                 sampling_rate=self.target_sr,
+                # Marks which of the 3000 mel frames are real audio, so the model
+                # can ignore the 30 s zero padding when pooling
+                return_attention_mask=True,
             )
 
             # We pad the audios here because the Whisper processor will transform the audios into spectrograms
@@ -870,10 +888,12 @@ class XEUSNestCollate:
         self.padding_value = padding_value
 
     def __call__(self, batch: List[Tuple[torch.Tensor, torch.Tensor]]) -> Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
-        audios, targets = zip(*batch)
+        # DynamicDataset yields (audio, gender, target); gender is -1 when gender data is off
+        audios, genders, targets = zip(*batch)
 
         audios = [torch.from_numpy(audio) if isinstance(audio, np.ndarray) else audio for audio in audios]
         targets = torch.stack([t if isinstance(t, torch.Tensor) else torch.tensor(t) for t in targets])
+        genders = torch.stack([g if isinstance(g, torch.Tensor) else torch.tensor(g) for g in genders])
         # pad audios ana take the length
         audios_lengths = [audio.shape[-1] for audio in audios]
         # pad audios
@@ -889,7 +909,8 @@ class XEUSNestCollate:
             "wav_lengths": torch.tensor(audios_lengths),
         }
 
-        return processed, targets
+        # XEUSModel / NESTModel unpack (audio, genders)
+        return (processed, genders), targets
 
 
 class XEUSNestTextCollate:
@@ -910,7 +931,9 @@ class XEUSNestTextCollate:
         self.padding_value = padding_value
 
     def __call__(self, batch: List[Tuple[torch.Tensor, torch.Tensor]]) -> Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
-        audios, transcripts, targets = zip(*batch)
+        # DynamicAudioTextDataset yields (audio, transcript, gender, target);
+        # the XEUS text models don't use gender, so it is dropped
+        audios, transcripts, _, targets = zip(*batch)
 
         audios = [torch.from_numpy(audio) if isinstance(audio, np.ndarray) else audio for audio in audios]
         targets = torch.stack([t if isinstance(t, torch.Tensor) else torch.tensor(t) for t in targets])
@@ -958,7 +981,9 @@ class XEUSNestTextSpeakerEmbCollate:
         self.padding_value = padding_value
 
     def __call__(self, batch: List[Tuple[torch.Tensor, torch.Tensor]]) -> Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
-        audios, transcripts, speaker_embs, targets = zip(*batch)
+        # DynamicAudioTextSpeakerEmbDataset yields (audio, transcript, speaker_emb, gender, target);
+        # the XEUS text models don't use gender, so it is dropped
+        audios, transcripts, speaker_embs, _, targets = zip(*batch)
 
         audios = [torch.from_numpy(audio) if isinstance(audio, np.ndarray) else audio for audio in audios]
         targets = torch.stack([t if isinstance(t, torch.Tensor) else torch.tensor(t) for t in targets])
@@ -1160,7 +1185,10 @@ class LastLayerEmbeddingTextCollate:
             return_tensors="pt"
         )
 
-        return (padded_features, tokenized_transcripts, genders), targets
+        # Lengths let the model ignore the padded audio frames
+        lengths = torch.tensor(lengths, dtype=torch.long)
+
+        return (padded_features, tokenized_transcripts, genders, lengths), targets
 
 
 class LastLayerEmbeddingTextMelSpecDataset(LastLayerEmbeddingTextDataset):
@@ -1322,6 +1350,8 @@ class LastLayerEmbeddingTextMelSpecCollate:
         features = processed_features
         lengths = [f.shape[0] for f in features]
         max_length = max(lengths)
+        # Lengths let the model ignore the padded audio frames
+        feature_lengths = torch.tensor(lengths, dtype=torch.long)
 
         feature_dim = features[0].shape[-1]
 
@@ -1347,7 +1377,9 @@ class LastLayerEmbeddingTextMelSpecCollate:
         for i, audio in enumerate(audios):
             padded_audios[i, :audio.shape[-1]] = audio.float()
 
-        return (padded_features, tokenized_transcripts, genders, padded_audios), targets
+        wav_lengths = torch.tensor(audios_lengths, dtype=torch.long)
+
+        return (padded_features, tokenized_transcripts, genders, padded_audios, feature_lengths, wav_lengths), targets
 
 
 class BimodalEmbeddingDataset(Dataset):
@@ -1595,7 +1627,11 @@ class BimodalEmbeddingCollate:
             padding_value=self.padding_value
         )  # Shape: [batch_size, max_text_length, feature_size]
 
-        return (padded_audio_features, padded_text_features), targets
+        # Lengths let the model ignore the padded frames/tokens when pooling
+        audio_lengths = torch.tensor([f.shape[0] for f in audio_features], dtype=torch.long)
+        text_lengths = torch.tensor([f.shape[0] for f in text_features], dtype=torch.long)
+
+        return (padded_audio_features, padded_text_features, audio_lengths, text_lengths), targets
 
 
 class BimodalEmbeddingMelSpecDataset(Dataset):
@@ -1802,7 +1838,12 @@ class BimodalEmbeddingMelSpecCollate:
         for i, audio in enumerate(audios):
             padded_audios[i, :audio.shape[-1]] = audio.float()
 
-        return (padded_audio_features, padded_text_features, padded_audios), targets
+        # Lengths let the model ignore the padding (embedding frames, tokens and waveform samples)
+        audio_lengths = torch.tensor([f.shape[0] for f in audio_features], dtype=torch.long)
+        text_lengths = torch.tensor([f.shape[0] for f in text_features], dtype=torch.long)
+        wav_lengths = torch.tensor(audios_lengths, dtype=torch.long)
+
+        return (padded_audio_features, padded_text_features, padded_audios, audio_lengths, text_lengths, wav_lengths), targets
 
 
 class BimodalEmbeddingF0Dataset(BimodalEmbeddingDataset):
@@ -1886,7 +1927,15 @@ class BimodalEmbeddingF0Collate:
             padding_value=256
         )  # Shape: [batch_size, max_f0_length, feature_size]
 
-        return (padded_audio_features, padded_text_features, padded_f0_features), targets
+        # Lengths let the model ignore the padded frames/tokens when pooling
+        audio_lengths = torch.tensor([f.shape[0] for f in audio_features], dtype=torch.long)
+        text_lengths = torch.tensor([f.shape[0] for f in text_features], dtype=torch.long)
+        f0_lengths = torch.tensor([f.shape[0] for f in f0_features], dtype=torch.long)
+
+        return (
+            padded_audio_features, padded_text_features, padded_f0_features,
+            audio_lengths, text_lengths, f0_lengths,
+        ), targets
 
 
 class BimodalEmbeddingF0MelSpecDataset(BimodalEmbeddingMelSpecDataset):
@@ -1987,7 +2036,16 @@ class BimodalEmbeddingF0MelSpecCollate:
         for i, audio in enumerate(audios):
             padded_audios[i, :audio.shape[-1]] = audio.float()
 
-        return (padded_audio_features, padded_text_features, padded_f0_features, padded_audios), targets
+        # Lengths let the model ignore the padding (embedding frames, tokens, F0 frames and waveform samples)
+        audio_lengths = torch.tensor([f.shape[0] for f in audio_features], dtype=torch.long)
+        text_lengths = torch.tensor([f.shape[0] for f in text_features], dtype=torch.long)
+        f0_lengths = torch.tensor([f.shape[0] for f in f0_features], dtype=torch.long)
+        wav_lengths = torch.tensor(audios_lengths, dtype=torch.long)
+
+        return (
+            padded_audio_features, padded_text_features, padded_f0_features, padded_audios,
+            audio_lengths, text_lengths, f0_lengths, wav_lengths,
+        ), targets
 
 
 
@@ -2104,6 +2162,8 @@ class DynamicAudioTextF0MelSpecCollate:
 
     def __call__(self, batch: List[Tuple[torch.Tensor, torch.Tensor]]) -> Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
         audios, transcripts, f0_features, targets = zip(*batch)
+        # F0 is stored per file as [T] or [1, T]; make it [T] so padding and lengths use the time axis
+        f0_features = [f.squeeze(0) if f.dim() > 1 and f.shape[0] == 1 else f for f in f0_features]
 
         audios = list(audios)
         targets = torch.stack([torch.as_tensor(t) for t in targets])
@@ -2114,6 +2174,8 @@ class DynamicAudioTextF0MelSpecCollate:
                 audios,
                 return_tensors="pt",
                 sampling_rate=self.target_sr,
+                # Marks which of the 3000 mel frames are real audio
+                return_attention_mask=True,
             )
 
             # take audio with the biggest length
@@ -2154,4 +2216,8 @@ class DynamicAudioTextF0MelSpecCollate:
             padding_value=256
         )  # Shape: [batch_size, max_f0_length, feature_size]
 
-        return (processed, tokenized_transcripts, padded_f0_features), targets
+        # Lengths let the model ignore the padding (F0 frames and waveform samples)
+        f0_lengths = torch.tensor([f.shape[0] for f in f0_features], dtype=torch.long)
+        wav_lengths = torch.tensor([audio.shape[-1] for audio in audios], dtype=torch.long)
+
+        return (processed, tokenized_transcripts, padded_f0_features, f0_lengths, wav_lengths), targets

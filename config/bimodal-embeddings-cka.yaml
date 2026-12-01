@@ -129,5 +129,5 @@ model_checkpoint:
     save_last: true
     save_weights_only: true
     monitor: "val/f1-score"
-    dirpath: "../checkpoints/ser-2025"
+    dirpath: "checkpoints" # relative to the repository root; weights go to <dirpath>/<run-id>/
     filename: "{epoch:02d}-{val/f1-score:.4f}"

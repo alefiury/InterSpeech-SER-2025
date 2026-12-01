@@ -49,7 +49,21 @@ class FineTuneCED(nn.Module):
         for param in self.backbone.parameters():
             param.requires_grad = False
 
-    def forward(self, x: torch.Tensor, **kwargs):
-        x = self.backbone(x)
+    def forward(self, x: torch.Tensor, lengths: torch.Tensor = None, **kwargs):
+        """
+        Args:
+            x: Waveforms [B, num_samples], zero-padded to the longest clip.
+            lengths: Optional [B] number of real samples per clip. CED has no
+                padding mask (it mean-pools over all patches), so when the clips
+                in the batch have different lengths each one is encoded on its own,
+                cropped to its real length, and the padding never reaches the model.
+        """
+        if lengths is not None and bool((lengths != x.shape[-1]).any()):
+            x = torch.cat(
+                [self.backbone(x[i:i + 1, :int(length)]) for i, length in enumerate(lengths)],
+                dim=0,
+            )
+        else:
+            x = self.backbone(x)
         embeddings = self.proj_layer(x)
         return embeddings

@@ -3,6 +3,8 @@ import argparse
 import pandas as pd
 from omegaconf import OmegaConf
 
+from utils.utils import load_split_metadata, add_targets
+
 
 def main():
     parser = argparse.ArgumentParser()
@@ -18,12 +20,10 @@ def main():
 
     config = OmegaConf.load(args.config_path)
 
-    train_data = pd.read_csv(config.datasets.train[0].metadata_path)
+    train_data = load_split_metadata(config.datasets.train[0])
 
     # use map to build "target" column
-    train_data["target"] = train_data[config.datasets.train[0].target_column].map(
-        config.data.label2id
-    )
+    train_data = add_targets(train_data, config.datasets.train[0].target_column, config.data.label2id, "train")
 
     # Calculate class weights
     class_counts = train_data["target"].value_counts().to_dict()

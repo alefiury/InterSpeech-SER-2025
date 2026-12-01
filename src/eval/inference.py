@@ -22,6 +22,7 @@ from pytorch_lightning.callbacks import ModelCheckpoint, LearningRateMonitor
 from sklearn.metrics import accuracy_score, f1_score, recall_score, precision_score
 
 from models.pl_wrapper import PLWrapper
+from utils.utils import run_id_from_checkpoint
 from utils.dataloader import (
     DynamicDataset,
     DynamicAudioTextDataset,
@@ -397,7 +398,7 @@ def main() -> None:
 
     output_dir = "results"
     os.makedirs(output_dir, exist_ok=True)
-    filename = f"results-{args.checkpoint_path.split('/')[-4]}-{os.path.basename(args.test_metadata_path)[:-4]}"
+    filename = f"results-{run_id_from_checkpoint(args.checkpoint_path)}-{os.path.basename(args.test_metadata_path)[:-4]}"
     output_filepath = os.path.join(output_dir, filename)
 
     df_test_metadata = pd.read_csv(args.test_metadata_path)

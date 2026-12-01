@@ -163,12 +163,14 @@ class PLWrapper(pl.LightningModule):
 
         if direction == 'to_uniform':
             for w in original_weights:
-                new_w = (1.0 - r) * w + r * 1.0
+                new_w = (1.0 - r_transformed) * w + r_transformed * 1.0
                 new_weights.append(new_w)
         elif direction == 'to_distribution':
             for w in original_weights:
-                new_w = (1.0 - r) * 1.0 + r * w
+                new_w = (1.0 - r_transformed) * 1.0 + r_transformed * w
                 new_weights.append(new_w)
+        else:
+            raise ValueError(f"Invalid class_weight_direction: {direction}. Choose 'to_uniform' or 'to_distribution'.")
         return torch.tensor(new_weights, dtype=torch.float)
 
     def train_dataloader(self):
@@ -371,80 +373,121 @@ class PLWrapper(pl.LightningModule):
         )
 
     def num_training_steps(self) -> int:
-        """Total training steps inferred from datamodule and devices."""
-        dataset = self.train_dataloader()
-        if self.trainer.max_steps and self.trainer.max_steps > 0:
-            return self.trainer.max_steps
-        dataset_size = len(dataset)
+        """
+        Total number of optimizer steps for the whole fit.
 
-        # In PyTorch Lightning >= 2.0, trainer.num_devices returns how many devices
-        # (GPUs/TPUs/CPUs) the trainer is using.
-        gpu_count = self.trainer.num_devices if self.trainer.num_devices else 1
-
-        print("="*100)
-        print(f"Dataset size: {dataset_size} | GPU count: {gpu_count}")
-
-        return (dataset_size // gpu_count) * self.trainer.max_epochs
+        Lightning's estimate already accounts for max_steps, max_epochs, the number of
+        devices, gradient accumulation and limit_train_batches. The step-wise schedulers
+        are stepped once per optimizer step, so this is their horizon.
+        """
+        total_steps = int(self.trainer.estimated_stepping_batches)
+        print("=" * 100)
+        print(
+            f"Estimated optimizer steps: {total_steps} | devices: {self.trainer.num_devices} "
+            f"| accumulate_grad_batches: {self.trainer.accumulate_grad_batches}"
+        )
+        return total_steps
 
     def configure_optimizers(self):
         """Configures the optimizer and the learning rate scheduler."""
-        # Start dataloaders to be able to get the number of steps per epoch
-        self.trainer.fit_loop.setup_data()
-
         max_num_steps = self.num_training_steps()
 
         print(f"Max number of steps: {max_num_steps}")
 
         opt_params = self.config.optimizer["params"]
-        scheduler_params = self.config.scheduler["params"]
+
+        optimizer_kwargs = dict(
+            lr=opt_params["learning_rate"],
+            eps=opt_params["eps"],
+            betas=opt_params["betas"],
+            weight_decay=opt_params["weight_decay"],
+        )
+
+        # Optional separate learning rate for the pretrained backbone(s): when
+        # "backbone_learning_rate" is set, every parameter whose name contains
+        # "backbone" (backbone, audio_backbone, text_backbone, ...) gets it, and all
+        # other parameters (the head) keep "learning_rate".
+        # Without it, a single group with "learning_rate" is used, as before.
+        lr_max = float(opt_params["learning_rate"])
+        lr_min = float(opt_params.get("min_learning_rate", 1.0e-6))
+        backbone_lr = opt_params.get("backbone_learning_rate")
+        if backbone_lr is not None:
+            backbone_lr = float(backbone_lr)
+            backbone_params, head_params = [], []
+            for name, param in self.named_parameters():
+                if not param.requires_grad:
+                    continue
+                (backbone_params if "backbone" in name else head_params).append(param)
+            param_groups = [
+                {"params": head_params, "lr": lr_max, "name": "head"},
+                {"params": backbone_params, "lr": backbone_lr, "name": "backbone"},
+            ]
+            # Drop empty groups (e.g. a frozen backbone)
+            kept = [i for i, group in enumerate(param_groups) if group["params"]]
+            param_groups = [param_groups[i] for i in kept]
+            group_lr_max = [lr_max, backbone_lr]
+            group_lr_min = [lr_min, float(opt_params.get("backbone_min_learning_rate", lr_min))]
+            lr_max = [group_lr_max[i] for i in kept]
+            lr_min = [group_lr_min[i] for i in kept]
+            print(
+                f"Head LR: {group_lr_max[0]} ({sum(p.numel() for p in head_params):,} params) | "
+                f"Backbone LR: {backbone_lr} ({sum(p.numel() for p in backbone_params):,} params)"
+            )
+        else:
+            param_groups = self.parameters()
 
         if self.config.optimizer.name.lower() == "adam":
-            optimizer = Adam(
-                self.parameters(),
-                eps=opt_params["eps"],
-                betas=opt_params["betas"],
-                weight_decay=opt_params["weight_decay"]
-            )
+            optimizer = Adam(param_groups, **optimizer_kwargs)
         elif self.config.optimizer.name.lower() == "adamw":
-            optimizer = AdamW(
-                self.parameters(),
-                eps=opt_params["eps"],
-                betas=opt_params["betas"],
-                weight_decay=opt_params["weight_decay"]
-            )
+            optimizer = AdamW(param_groups, **optimizer_kwargs)
         else:
             raise ValueError(f"Invalid optimizer: {self.config.optimizer.name}")
 
-        if not self.config["scheduler"]:
+        if not self.config.get("scheduler"):
             return optimizer
 
-        scheduler = None
-        if self.config.scheduler.name.lower() == "reducelronplateau":
+        scheduler_params = self.config.scheduler.get("params") or {}
+        scheduler_name = self.config.scheduler.name.lower()
+
+        if scheduler_name == "reducelronplateau":
+            # Reacts to a validation metric, so it is stepped once per validation epoch
+            monitor = scheduler_params.get("monitor", "val/loss")
+            mode = scheduler_params.get("mode", "max" if monitor.endswith(("f1-score", "accuracy", "recall", "precision")) else "min")
             scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
                 optimizer,
-                "min",
-                patience=scheduler_params.get("patience", max_num_steps*0.25),
-                factor=0.9,
-                min_lr=opt_params.get("min_learning_rate", 1.0e-6)
+                mode=mode,
+                patience=int(scheduler_params.get("patience", 2)),
+                factor=float(scheduler_params.get("factor", 0.9)),
+                min_lr=opt_params.get("min_learning_rate", 1.0e-6),
             )
+            return {
+                "optimizer": optimizer,
+                "lr_scheduler": {
+                    "scheduler": scheduler,
+                    "interval": "epoch",
+                    "frequency": 1,
+                    "monitor": monitor,
+                    # Fail loudly if the monitored metric is not logged (e.g. a typo in "monitor")
+                    "strict": True,
+                },
+            }
 
-        elif self.config.scheduler.name.lower() == "cosinewarmuplr":
+        if scheduler_name == "cosinewarmuplr":
             scheduler = CosineWarmupLR(
                 optimizer,
-                lr_min=opt_params.get("min_learning_rate", 1.0e-6),
-                lr_max=opt_params["learning_rate"],
-                warmup=scheduler_params.get("warmup_lr", max_num_steps*0.05),
+                lr_min=lr_min,
+                lr_max=lr_max,
+                warmup=int(scheduler_params.get("warmup_lr", max_num_steps * 0.05)),
                 T_max=max_num_steps,
             )
 
-        elif self.config.scheduler.name.lower() == "linearlr":
+        elif scheduler_name == "linearlr":
             scheduler = LinearLR(
                 optimizer,
                 start_factor=scheduler_params.get("start_factor", 1.0 / 3.0),
                 end_factor=scheduler_params.get("end_factor", 1.0),
                 total_iters=scheduler_params.get("total_iters", 5),
                 last_epoch=scheduler_params.get("last_epoch", -1),
-                verbose=scheduler_params.get("verbose", False)
             )
         else:
             raise ValueError(f"Invalid scheduler: {self.config.scheduler.name}")
@@ -491,8 +534,8 @@ class PLWrapper(pl.LightningModule):
             loss = ce_loss + w * aux_loss
 
             # optional logs
-            self.log("train/cka_loss", aux_loss, on_step=True, on_epoch=True, prog_bar=False, logger=True)
-            self.log("train/ce_loss",  ce_loss,  on_step=True, on_epoch=True, prog_bar=False, logger=True)
+            self.log("train/cka_loss", aux_loss, on_step=True, on_epoch=True, prog_bar=False, logger=True, sync_dist=True)
+            self.log("train/ce_loss",  ce_loss,  on_step=True, on_epoch=True, prog_bar=False, logger=True, sync_dist=True)
 
         if self.config.data.get("mixup_alpha", 0.0) > 0.0:
             targets = torch.argmax(targets, dim=1)
@@ -508,7 +551,7 @@ class PLWrapper(pl.LightningModule):
         # # Log metrics
         # self.log_dict(metrics, on_step=True, on_epoch=True, prog_bar=True, logger=True)
         # Log training loss
-        self.log("train/loss", loss, on_step=True, on_epoch=True, prog_bar=True, logger=True)
+        self.log("train/loss", loss, on_step=True, on_epoch=True, prog_bar=True, logger=True, sync_dist=True)
 
         return loss
 
@@ -532,8 +575,8 @@ class PLWrapper(pl.LightningModule):
             loss = ce_loss + w * aux_loss
 
             # optional logs
-            self.log("val/cka_loss", aux_loss, on_step=True, on_epoch=True, prog_bar=False, logger=True)
-            self.log("val/ce_loss",  ce_loss,  on_step=True, on_epoch=True, prog_bar=False, logger=True)
+            self.log("val/cka_loss", aux_loss, on_step=True, on_epoch=True, prog_bar=False, logger=True, sync_dist=True)
+            self.log("val/ce_loss",  ce_loss,  on_step=True, on_epoch=True, prog_bar=False, logger=True, sync_dist=True)
 
         if self.config.data.get("mixup_alpha", 0.0) > 0.0:
             targets = torch.argmax(targets, dim=1)
@@ -549,7 +592,7 @@ class PLWrapper(pl.LightningModule):
         # # Log metrics
         # self.log_dict(metrics, on_step=True, on_epoch=True, prog_bar=True, logger=True)
         # Log validation loss
-        self.log("val/loss", loss, on_step=True, on_epoch=True, prog_bar=True, logger=True)
+        self.log("val/loss", loss, on_step=True, on_epoch=True, prog_bar=True, logger=True, sync_dist=True)
         # Log confusion matrix
         # preds = torch.argmax(logits, dim=1)
         # self.confusion_matrix(preds, targets)
@@ -557,12 +600,55 @@ class PLWrapper(pl.LightningModule):
         return loss
 
 
+    def _is_distributed(self) -> bool:
+        return (
+            self.trainer is not None
+            and self.trainer.world_size > 1
+            and torch.distributed.is_available()
+            and torch.distributed.is_initialized()
+        )
+
+    def _gather_from_ranks(self, local: np.ndarray) -> list:
+        """Returns the arrays of every process, in rank order (just [local] on a single device)."""
+        if not self._is_distributed():
+            return [local]
+        gathered = [None] * self.trainer.world_size
+        torch.distributed.all_gather_object(gathered, local)
+        return gathered
+
+    def _gather_train_outputs(self):
+        """All training predictions/targets of the epoch, from every GPU."""
+        preds = np.concatenate(self._gather_from_ranks(np.concatenate(self.train_preds)))
+        targets = np.concatenate(self._gather_from_ranks(np.concatenate(self.train_targets)))
+        return preds, targets
+
+    def _gather_val_outputs(self):
+        """
+        All validation predictions/targets from every GPU, in dataset order and
+        without the samples Lightning duplicates to even out the GPUs.
+
+        Under DDP the validation set is split by a DistributedSampler (shuffle=False):
+        GPU r gets samples r, r+W, r+2W, ... of the dataset padded with its first
+        samples up to a multiple of W (W = number of GPUs). Interleaving the per-GPU
+        outputs restores dataset order, and cutting at len(dataset) drops the padding.
+        """
+        preds = self._gather_from_ranks(np.concatenate(self.val_preds))
+        targets = self._gather_from_ranks(np.concatenate(self.val_targets))
+        if len(preds) == 1:
+            return preds[0], targets[0]
+        if len({len(x) for x in preds}) != 1:
+            # Unexpected sampler layout: fall back to plain concatenation (may keep duplicates)
+            return np.concatenate(preds), np.concatenate(targets)
+        n = len(self.val_dataset)
+        preds = np.stack(preds, axis=1).reshape(-1)[:n]
+        targets = np.stack(targets, axis=1).reshape(-1)[:n]
+        return preds, targets
+
     def on_train_epoch_end(self):
         """Called at the end of the training epoch."""
         if self.train_preds and self.train_targets:
-            # Concatenate all predictions and targets
-            all_preds = np.concatenate(self.train_preds)
-            all_targets = np.concatenate(self.train_targets)
+            # Predictions and targets of every GPU
+            all_preds, all_targets = self._gather_train_outputs()
 
             # Compute metrics using sklearn
             train_accuracy = accuracy_score(all_targets, all_preds)
@@ -570,20 +656,21 @@ class PLWrapper(pl.LightningModule):
             train_recall = recall_score(all_targets, all_preds, average='macro', zero_division=0)
             train_f1 = f1_score(all_targets, all_preds, average='macro', zero_division=0)
 
-            # Log the metrics
-            self.log("train/accuracy", train_accuracy, prog_bar=True, logger=True)
-            self.log("train/precision", train_precision, prog_bar=True, logger=True)
-            self.log("train/recall", train_recall, prog_bar=True, logger=True)
-            self.log("train/f1-score", train_f1, prog_bar=True, logger=True)
+            # Log the metrics (identical on every GPU after the gather)
+            self.log("train/accuracy", train_accuracy, prog_bar=True, logger=True, sync_dist=True)
+            self.log("train/precision", train_precision, prog_bar=True, logger=True, sync_dist=True)
+            self.log("train/recall", train_recall, prog_bar=True, logger=True, sync_dist=True)
+            self.log("train/f1-score", train_f1, prog_bar=True, logger=True, sync_dist=True)
 
-            cm = confusion_matrix(all_targets, all_preds)
-            fig = self._plot_confusion_matrix(cm)
-            self.logger.log_image(
-                "train/confusion_matrix",
-                [wandb.Image(fig, caption="Confusion Matrix")],
-                self.current_epoch
-            )
-            plt.close(fig)
+            if self.trainer.is_global_zero:
+                cm = confusion_matrix(all_targets, all_preds)
+                fig = self._plot_confusion_matrix(cm)
+                self.logger.log_image(
+                    "train/confusion_matrix",
+                    [wandb.Image(fig, caption="Confusion Matrix")],
+                    self.current_epoch
+                )
+                plt.close(fig)
 
             # Reset the lists for the next epoch
             self.train_preds = []
@@ -592,28 +679,30 @@ class PLWrapper(pl.LightningModule):
     def on_validation_epoch_end(self):
         # Compute metrics using sklearn
         if self.val_preds and self.val_targets:
-            all_preds = np.concatenate(self.val_preds)
-            all_targets = np.concatenate(self.val_targets)
+            # Predictions and targets of every GPU, in dataset order, without padding duplicates
+            all_preds, all_targets = self._gather_val_outputs()
 
             val_accuracy = accuracy_score(all_targets, all_preds)
             val_precision = precision_score(all_targets, all_preds, average='macro', zero_division=0)
             val_recall = recall_score(all_targets, all_preds, average='macro', zero_division=0)
             val_f1 = f1_score(all_targets, all_preds, average='macro', zero_division=0)
 
-            # Log the metrics
-            self.log("val/accuracy", val_accuracy, prog_bar=True, logger=True)
-            self.log("val/precision", val_precision, prog_bar=True, logger=True)
-            self.log("val/recall", val_recall, prog_bar=True, logger=True)
-            self.log("val/f1-score", val_f1, prog_bar=True, logger=True)
+            # Log the metrics (identical on every GPU after the gather, so the
+            # checkpoint callback makes the same decision on all of them)
+            self.log("val/accuracy", val_accuracy, prog_bar=True, logger=True, sync_dist=True)
+            self.log("val/precision", val_precision, prog_bar=True, logger=True, sync_dist=True)
+            self.log("val/recall", val_recall, prog_bar=True, logger=True, sync_dist=True)
+            self.log("val/f1-score", val_f1, prog_bar=True, logger=True, sync_dist=True)
 
-            cm = confusion_matrix(all_targets, all_preds)
-            fig = self._plot_confusion_matrix(cm)
-            self.logger.log_image(
-                "val/confusion_matrix",
-                [wandb.Image(fig, caption="Confusion Matrix")],
-                self.current_epoch
-            )
-            plt.close(fig)
+            if self.trainer.is_global_zero:
+                cm = confusion_matrix(all_targets, all_preds)
+                fig = self._plot_confusion_matrix(cm)
+                self.logger.log_image(
+                    "val/confusion_matrix",
+                    [wandb.Image(fig, caption="Confusion Matrix")],
+                    self.current_epoch
+                )
+                plt.close(fig)
 
             # Reset the lists for the next epoch
             self.val_preds = []
@@ -626,13 +715,14 @@ class PLWrapper(pl.LightningModule):
                 direction=self.config.data.get("class_weight_direction", "to_uniform"),
                 ratio_degree=self.config.data.get("class_weight_ratio_degree", 1)
             )
-            fig = self._plot_class_weights(class_weights)
-            self.logger.log_image(
-                "val/class_weights",
-                [wandb.Image(fig, caption="Class Weights")],
-                self.current_epoch
-            )
-            plt.close(fig)
+            if self.trainer.is_global_zero:
+                fig = self._plot_class_weights(class_weights)
+                self.logger.log_image(
+                    "val/class_weights",
+                    [wandb.Image(fig, caption="Class Weights")],
+                    self.current_epoch
+                )
+                plt.close(fig)
         # Compute the confusion matrix
         # cm = self.confusion_matrix.compute().cpu().numpy()
         # # Reset confusion matrix for the next epoch

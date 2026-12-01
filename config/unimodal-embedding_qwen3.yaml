@@ -18,7 +18,7 @@ datasets:
 
     val:
         - name: Validation
-          metadata_path: "/hadatasets/alef.ferreira/SER/Interspeech/InterSpeech-SER-2025/Dataset/train_set.csv"
+          metadata_path: "/hadatasets/alef.ferreira/SER/Interspeech/InterSpeech-SER-2025/Dataset/validation_set.csv"
           base_dir: "/hadatasets/alef.ferreira/SER/Interspeech/embeddings_qwen3/Texts_Qwen3_embeddings"
           filename_column: "FileName"
           target_column: "EmoClass"
@@ -98,5 +98,5 @@ model_checkpoint:
     save_last: true
     save_weights_only: true
     monitor: "val/f1-score"
-    dirpath: "../checkpoints/ser-2025"
+    dirpath: "checkpoints" # relative to the repository root; weights go to <dirpath>/<run-id>/
     filename: "{epoch:02d}-{step:02d}-{val/f1-score:.4f}"

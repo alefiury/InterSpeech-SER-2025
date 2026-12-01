@@ -12,6 +12,63 @@ results_unlabeled/
 results_true_test/
 results/
 
+# Model checkpoints / weights
+checkpoints/
+lightning_logs/
+*.ckpt
+*.pt
+*.pth
+*.safetensors
+*.onnx
+*.h5
+
+# Extracted embeddings / large data artifacts
+*.npy
+*.npz
+*.pkl
+*.pickle
+*.parquet
+*.arrow
+*.h5py
+*.hdf5
+
+# Audio files
+*.wav
+*.flac
+*.mp3
+*.ogg
+*.m4a
+
+# Archives
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.7z
+*.rar
+
+# Experiment tracking / training outputs
+mlruns/
+outputs/
+multirun/
+runs/
+tensorboard/
+nohup.out
+
+# IDE / editor
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Claude Code local settings
+.claude/settings.local.json
+
 # C extensions
 *.so
 

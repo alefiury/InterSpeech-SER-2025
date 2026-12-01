@@ -1,3 +1,4 @@
+import os
 import torch
 import pandas as pd
 
@@ -18,6 +19,76 @@ from utils.dataloader import (
 )
 
 
+def load_split_metadata(dataset_cfg) -> pd.DataFrame:
+    """
+    Reads the metadata CSV of one entry of `datasets.train` / `datasets.val`.
+
+    Optional keys let one metadata file hold every split:
+        split_column: name of the column with the split of each row (e.g. "Split_Set")
+        split_name:   the split(s) to keep, a single value (e.g. "Train") or a list
+                      (e.g. ["Test1", "Test2"])
+    Without them the whole file is used, as before.
+    """
+    data = pd.read_csv(dataset_cfg.metadata_path)
+
+    split_column = dataset_cfg.get("split_column", None)
+    split_name = dataset_cfg.get("split_name", None)
+    if split_column is None and split_name is None:
+        return data
+    if split_column is None or split_name is None:
+        raise ValueError(
+            f"Dataset '{dataset_cfg.get('name', dataset_cfg.metadata_path)}': set both "
+            f"'split_column' and 'split_name' (got split_column={split_column!r}, split_name={split_name!r})."
+        )
+    if split_column not in data.columns:
+        raise ValueError(
+            f"split_column '{split_column}' is not a column of {dataset_cfg.metadata_path}. "
+            f"Columns: {list(data.columns)}"
+        )
+
+    names = [split_name] if isinstance(split_name, str) else [str(n) for n in split_name]
+    available = data[split_column].astype(str)
+    missing = [n for n in names if n not in set(available)]
+    if missing:
+        raise ValueError(
+            f"split_name {missing} not found in column '{split_column}' of {dataset_cfg.metadata_path}. "
+            f"Available splits: {sorted(available.unique())}"
+        )
+
+    # reset_index so row positions match the dataset's integer indexing
+    data = data[available.isin(names)].reset_index(drop=True)
+    print(f"Using split {names} of '{split_column}' in {dataset_cfg.metadata_path}: {len(data)} rows")
+    return data
+
+
+def add_targets(data: pd.DataFrame, target_column: str, label2id, split_label: str = "") -> pd.DataFrame:
+    """
+    Adds an integer "target" column from `target_column` using `label2id`.
+
+    Rows whose label is not in label2id (e.g. MSP-Podcast's "X"/"O" for no annotator
+    agreement, or empty labels) are dropped and reported. Unmapped labels would
+    otherwise become NaN, which turns the whole column into floats and breaks the
+    cross-entropy loss ("not implemented for 'Double'").
+    """
+    label2id = dict(label2id)
+    if target_column not in data.columns:
+        raise ValueError(f"target_column '{target_column}' not found. Columns: {list(data.columns)}")
+
+    targets = data[target_column].map(label2id)
+    unknown = targets.isna()
+    if unknown.any():
+        counts = data.loc[unknown, target_column].fillna("<empty>").astype(str).value_counts()
+        print(
+            f"[{split_label or 'data'}] dropping {int(unknown.sum())} of {len(data)} rows whose "
+            f"'{target_column}' is not in label2id: {counts.to_dict()}"
+        )
+    data = data.loc[~unknown].copy()
+    data["target"] = targets[~unknown].astype("int64")
+    if data.empty:
+        raise ValueError(f"[{split_label or 'data'}] no rows left after mapping '{target_column}' with label2id.")
+    return data.reset_index(drop=True)
+
+
 def build_dataloaders(config):
     """Builds the dataloader for the CAL-MOS model.
 
@@ -29,17 +100,13 @@ def build_dataloaders(config):
 
     Tuple[DataLoader, DataLoader]: Train and validation dataloaders
     """
-    train_data = pd.read_csv(config.datasets.train[0].metadata_path)
-    val_data = pd.read_csv(config.datasets.val[0].metadata_path)
+    train_data = load_split_metadata(config.datasets.train[0])
+    val_data = load_split_metadata(config.datasets.val[0])
 
     # use map to build "target" column
-    train_data["target"] = train_data[config.datasets.train[0].target_column].map(
-        config.data.label2id
-    )
-
-    val_data["target"] = val_data[config.datasets.val[0].target_column].map(
-        config.data.label2id
-    )
+    # Integer targets; rows with labels outside label2id are dropped (and reported)
+    train_data = add_targets(train_data, config.datasets.train[0].target_column, config.data.label2id, "train")
+    val_data = add_targets(val_data, config.datasets.val[0].target_column, config.data.label2id, "val")
 
     # check if "config.data.gender2id" exists
     # print("-"*100)
@@ -465,11 +532,11 @@ def build_dataloaders(config):
 
 
 def get_classes_weights(config):
-    train_data = pd.read_csv(config.datasets.train[0].metadata_path)
+    # Same rows as the training set (respects split_column / split_name)
+    train_data = load_split_metadata(config.datasets.train[0])
     # use map to build "target" column
-    train_data["target"] = train_data[config.datasets.train[0].target_column].map(
-        config.data.label2id
-    )
+    # Same rows as the training set: labels outside label2id are dropped
+    train_data = add_targets(train_data, config.datasets.train[0].target_column, config.data.label2id, "train")
     # Calculate class weights
     class_counts = train_data["target"].value_counts().to_dict()
     total_samples = len(train_data)
@@ -481,3 +548,24 @@ def get_classes_weights(config):
 
     class_weights = torch.tensor(class_weights).float()
     return class_weights
+
+def run_id_from_checkpoint(checkpoint_path: str) -> str:
+    """
+    Run id of a checkpoint, for all the layouts this project has used:
+      checkpoints/<run_id>/epoch=05-step=1200-val_f1-score=0.6123.ckpt   (current)
+      checkpoints/<run_id>/last.ckpt                                     (current)
+      <root>/<run_id>/checkpoints/last.ckpt                              (older runs)
+      <root>/<run_id>/checkpoints/epoch=05-val/f1-score=0.6123.ckpt      (older runs)
+    """
+    parts = os.path.normpath(os.path.abspath(checkpoint_path)).split(os.sep)
+    parent = parts[-2] if len(parts) > 1 else ""
+    grandparent = parts[-3] if len(parts) > 2 else ""
+    # Older runs: "/" in the metric name put each checkpoint in a "...-val/" sub-folder
+    # (wandb run ids never end in "-val", so this doesn't match the current layout)
+    if grandparent == "checkpoints" and parent.endswith("-val") and len(parts) > 3:
+        return parts[-4]
+    # Older runs: <run_id>/checkpoints/<file>
+    if parent == "checkpoints" and grandparent:
+        return grandparent
+    # Current layout: <root>/<run_id>/<file>
+    return parent

@@ -1,48 +1,72 @@
-import torch
-import numpy as np
+import math
+
 from torch.optim import lr_scheduler
 
 
 class CosineWarmupLR(lr_scheduler._LRScheduler):
-    def __init__(self, optimizer, lr_min, lr_max, warmup=0, T_max=10):
-        """ Description: get warmup cosine lr scheduler
+    def __init__(self, optimizer, lr_min, lr_max, warmup=0, T_max=10, last_epoch=-1):
+        """ Description: linear warmup followed by cosine decay, stepped once per optimizer step.
+
+        - steps [0, warmup): linear from lr_min to lr_max
+        - steps [warmup, T_max]: cosine from lr_max down to lr_min
+        - steps after T_max: held at lr_min (the cosine does not wrap back up)
+
+        The learning rate is a pure function of the step index (`last_epoch`), so it
+        stays correct if `get_lr` is called more than once per step and when the
+        scheduler state is restored from a checkpoint.
+
         :param optimizer: (torch.optim.*), torch optimizer
-        :param lr_min: (float), minimum learning rate
-        :param lr_max: (float), maximum learning rate
+        :param lr_min: (float or list of floats), minimum learning rate; a list gives
+            one value per optimizer param group
+        :param lr_max: (float or list of floats), maximum learning rate; same rule as lr_min
         :param warmup: (int), warm up iterations
         :param T_max: (int), maximum number of steps
         Example:
-        <<< epochs = 100
+        <<< steps = 100
         <<< warm_up = 5
-        <<< cosine_lr = WarmupCosineLR(optimizer, 1e-9, 1e-3, warm_up, epochs)
+        <<< cosine_lr = CosineWarmupLR(optimizer, 1e-9, 1e-3, warm_up, steps)
         <<< lrs = []
-        <<< for epoch in range(epochs):
-        <<< optimizer.step()
-        <<< lrs.append(optimizer.state_dict()['param_groups'][0]['lr'])
-        <<< cosine_lr.step()
+        <<< for step in range(steps):
+        <<<     optimizer.step()
+        <<<     lrs.append(optimizer.param_groups[0]['lr'])
+        <<<     cosine_lr.step()
         <<< plt.plot(lrs, color='r')
         <<< plt.show() """
 
-        self.lr_min = lr_min
-        self.lr_max = lr_max
-        self.warmup = warmup
-        self.T_max = T_max
-        self.cur = 0
+        # lr_min / lr_max may be a single value (shared by every param group) or a
+        # list with one value per param group (e.g. a smaller one for the backbone)
+        num_groups = len(optimizer.param_groups)
+        self.lr_min = self._per_group(lr_min, num_groups, "lr_min")
+        self.lr_max = self._per_group(lr_max, num_groups, "lr_max")
+        self.warmup = max(0, int(warmup))
+        self.T_max = max(1, int(T_max))
 
-        super().__init__(optimizer, -1)
+        super().__init__(optimizer, last_epoch)
+
+    @staticmethod
+    def _per_group(value, num_groups: int, name: str):
+        """Expands a scalar to one value per param group, or checks a list's length."""
+        if isinstance(value, (list, tuple)):
+            if len(value) != num_groups:
+                raise ValueError(
+                    f"{name} has {len(value)} values but the optimizer has {num_groups} param groups."
+                )
+            return [float(v) for v in value]
+        return [float(value)] * num_groups
+
+    def _lr_at(self, step: int, lr_min: float, lr_max: float) -> float:
+        if self.warmup > 0 and step < self.warmup:
+            return lr_min + (lr_max - lr_min) * step / self.warmup
+        # Guard against T_max <= warmup (no room for the cosine phase)
+        decay_steps = max(1, self.T_max - self.warmup)
+        progress = min(1.0, max(0.0, (step - self.warmup) / decay_steps))
+        return lr_min + (lr_max - lr_min) * 0.5 * (1.0 + math.cos(math.pi * progress))
 
     def get_lr(self):
-        if (self.warmup == 0) & (self.cur == 0):
-            lr = self.lr_max
-        elif (self.warmup != 0) & (self.cur <= self.warmup):
-            lr = self.lr_min + (self.lr_max - self.lr_min) * self.cur / self.warmup
-        else:
-            lr = self.lr_min + (self.lr_max - self.lr_min) * 0.5 * \
-                 (np.cos((self.cur - self.warmup) / (self.T_max - self.warmup) * np.pi) + 1)
-
-        self.cur += 1
-
-        return [lr for _ in self.base_lrs]
+        return [
+            self._lr_at(self.last_epoch, lr_min, lr_max)
+            for lr_min, lr_max in zip(self.lr_min, self.lr_max)
+        ]
 
 
 class LinearLR(lr_scheduler._LRScheduler):
@@ -55,10 +79,9 @@ class LinearLR(lr_scheduler._LRScheduler):
         last_epoch=-1,
         verbose=False
     ):
-        """Decays the learning rate of each parameter group by linearly changing small
-        multiplicative factor until the number of epoch reaches a pre-defined milestone: total_iters.
-        Notice that such decay can happen simultaneously with other changes to the learning rate
-        from outside this scheduler. When last_epoch=-1, sets initial lr as lr.
+        """Scales the learning rate of each parameter group by a factor that changes
+        linearly from start_factor to end_factor over total_iters steps, then stays at
+        end_factor. Each group keeps its own base learning rate.
 
         Args:
             optimizer (Optimizer): Wrapped optimizer.
@@ -70,8 +93,8 @@ class LinearLR(lr_scheduler._LRScheduler):
             total_iters (int): The number of iterations that multiplicative factor reaches to 1.
                 Default: 5.
             last_epoch (int): The index of the last epoch. Default: -1.
-            verbose (bool): If ``True``, prints a message to stdout for
-                each update. Default: ``False``.
+            verbose (bool): Kept for config compatibility; ignored (recent PyTorch
+                versions no longer accept it). Default: ``False``.
 
         Example:
             # xdoctest: +SKIP
@@ -87,26 +110,18 @@ class LinearLR(lr_scheduler._LRScheduler):
                 validate(...)
                 scheduler.step()
         """
+        if not 0.0 < start_factor <= 1.0 or not 0.0 <= end_factor <= 1.0:
+            raise ValueError("start_factor must be in (0, 1] and end_factor in [0, 1].")
 
-        self.start_factor = start_factor
-        self.end_factor = end_factor
-        self.total_iters = total_iters
-        self.lr = 0
-        self.cur = 0
-        super().__init__(optimizer, -1)
+        self.start_factor = float(start_factor)
+        self.end_factor = float(end_factor)
+        self.total_iters = max(1, int(total_iters))
+        super().__init__(optimizer, last_epoch)
+
+    def _factor_at(self, step: int) -> float:
+        progress = min(step, self.total_iters) / self.total_iters
+        return self.start_factor + (self.end_factor - self.start_factor) * progress
 
     def get_lr(self):
-        if self.cur == 0:
-            self.lr = [group['lr'] * self.start_factor for group in self.optimizer.param_groups]
-        elif (self.cur > self.total_iters):
-            self.lr = [group['lr'] for group in self.optimizer.param_groups]
-        else:
-            self.lr = [group['lr'] * (1. + (self.end_factor - self.start_factor) /
-                                      (self.total_iters * self.start_factor + (self.cur - 1) * (
-                                                  self.end_factor - self.start_factor)))
-                       for group in self.optimizer.param_groups]
-        self.cur += 1
-        if isinstance(self.lr[0], torch.Tensor):
-            return [self.lr[0].item() for _ in self.base_lrs]
-        else:
-            return [self.lr[0] for _ in self.base_lrs]
+        factor = self._factor_at(self.last_epoch)
+        return [base_lr * factor for base_lr in self.base_lrs]

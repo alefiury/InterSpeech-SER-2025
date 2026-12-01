@@ -15,5 +15,4 @@ CUDA_VISIBLE_DEVICES=$GPU_ID python3 extract_text_embs_qwen3.py \
     --file-col FileName \
     --text-col Transcript \
     --max-length 512 \
-    --transcript-audio \
     --base-dir /hadatasets/alef.ferreira/SER/Interspeech/Audios
